@@ -159,10 +159,13 @@ def server_run(
         from funflix_api.app import create_app
 
         target = create_app(config)
+        factory = False
     else:
-        target = "funflix_api.app:app"
+        target = "funflix_api.app:create_app"
+        factory = True
     uvicorn.run(
         target,
+        factory=factory,
         host=resolved_host,
         port=resolved_port,
         reload=reload,
@@ -187,6 +190,9 @@ def server_start(
     existing = _read_server_pid()
     if existing is not None and _pid_is_live(existing):
         _fail(f"funflix-api 已在运行（pid {existing}）")
+
+    # 启动子进程前先校验配置与监听地址，避免先拉进程再失败
+    _resolve_server_host_port(host, port, config)
 
     pid_file = _server_pid_file()
     log_file = _server_log_file()

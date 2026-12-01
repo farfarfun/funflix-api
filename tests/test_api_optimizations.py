@@ -433,3 +433,137 @@ class TestApiOptimizations:
         )
         assert resp.status_code == 200
         assert resp.headers.get("content-encoding") == "gzip"
+
+    async def test_patch_source_rejects_null_non_nullable_and_blocks_ssrf(
+        self, admin_client
+    ) -> None:
+        # SSRF 拦截：拒绝回环与云元数据 IP
+        for bad_url in (
+            "http://127.0.0.1/feed.xml",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://localhost:8080/rss",
+            "ftp://example.com/feed.xml",
+        ):
+            r = await admin_client.post("/api/v1/sources", json={"url": bad_url})
+            assert r.status_code == 422, f"应拒绝 {bad_url}，实际返回 {r.status_code}"
+
+        created = (
+            await admin_client.post(
+                "/api/v1/sources", json={"url": "https://t.me/s/test_null_patch"}
+            )
+        ).json()
+        resp = await admin_client.patch(f"/api/v1/sources/{created['id']}", json={"enabled": None})
+        assert resp.status_code == 422
+
+    async def test_detail_rate_limiter_covers_compact_uuid_and_security_headers(
+        self, guest_client
+    ) -> None:
+        from funflix_api.app import _SlidingWindowLimiter
+
+        app = guest_client._transport.app
+        app.state.detail_rate_limiter = _SlidingWindowLimiter(limit_per_minute=1)
+        compact_uuid = "00000000000000000000000000000000"
+        first = await guest_client.get(
+            f"/api/v1/works/{compact_uuid}",
+            headers={"X-Forwarded-For": "1.1.1.1, 9.9.9.9"},
+        )
+        assert first.status_code == 404
+        # 即使伪造不同的最左 X-Forwarded-For，只要最右非私网 IP 相同仍会被限流
+        second = await guest_client.get(
+            f"/api/v1/works/{compact_uuid}/related",
+            headers={"X-Forwarded-For": "2.2.2.2, 9.9.9.9"},
+        )
+        assert second.status_code == 429
+        assert second.headers.get("X-Content-Type-Options") == "nosniff"
+        assert second.headers.get("X-Frame-Options") == "DENY"
+        assert second.headers.get("Cache-Control") == "no-store"
+
+    async def test_session_secret_validation_and_sso_next_path_traversal(self) -> None:
+        from pydantic import ValidationError
+
+        from funflix_api import __version__
+        from funflix_api.config import load_session_config
+        from funflix_api.v1.sso import _next_path
+
+        assert __version__ != "0.1.0"
+        with pytest.raises(ValidationError):
+            load_session_config({"session_secret": "   "})
+        with pytest.raises(ValidationError):
+            load_session_config({"session_secret": "short"})
+
+        assert _next_path("/web/dashboard") == "/web/dashboard"
+        assert _next_path("/web/../api/v1/stats") == "/web/"
+        assert _next_path("/web/" + "a" * 600) == "/web/"
+
+    async def test_related_works_excludes_empty_shell_works(self, guest_client, session) -> None:
+        from funflix.models import Tag, TagKind, media_tag
+
+        w1 = Work(
+            title="主作品",
+            norm_key="主作品",
+            media_type=MediaType.MOVIE,
+            year=2025,
+            aliases=[],
+            resource_count=1,
+            valid_resource_count=1,
+        )
+        w_empty = Work(
+            title="空壳同标签作品",
+            norm_key="空壳同标签作品",
+            media_type=MediaType.MOVIE,
+            year=2025,
+            aliases=[],
+            resource_count=0,
+            valid_resource_count=0,
+        )
+        tag = Tag(kind=TagKind.GENRE, name="动作", norm_key="动作", media_count=2)
+        session.add_all([w1, w_empty, tag])
+        await session.flush()
+        for w in (w1, w_empty):
+            m = Media(
+                work_id=w.id,
+                season=0,
+                title=w.title,
+                norm_key=w.norm_key,
+                media_type=MediaType.MOVIE,
+                year=2025,
+                aliases=[],
+            )
+            session.add(m)
+            await session.flush()
+            await session.execute(
+                media_tag.insert().values(media_id=m.id, tag_id=tag.id, created_at=utcnow())
+            )
+        await session.commit()
+
+        related = (await guest_client.get(f"/api/v1/works/{w1.id}/related")).json()
+        assert all(item["title"] != "空壳同标签作品" for item in related)
+
+    async def test_admin_job_manager_never_evicts_running_job_and_cleans_cancelled_key(
+        self,
+    ) -> None:
+        from funflix_api.v1.jobs import AdminJobManager
+
+        mgr = AdminJobManager(max_concurrency=2)
+        gate = asyncio.Event()
+
+        async def _slow() -> str:
+            await gate.wait()
+            return "slow-ok"
+
+        async def _fast() -> str:
+            return "fast-ok"
+
+        slow = mgr.submit(kind="collect", target="slow-src", runner=_slow)
+        await asyncio.sleep(0.02)
+        for i in range(105):
+            mgr.submit(kind="parse", target=f"fast-{i}", runner=_fast)
+        await asyncio.sleep(0.05)
+
+        # 运行中的 slow 任务绝不能被历史上限淘汰
+        assert mgr.get_job(slow.id) is not None
+        assert mgr.get_job(slow.id).status == "running"
+
+        await mgr.shutdown()
+        assert slow.status == "failed"
+        assert "collect:slow-src" not in mgr._active_keys

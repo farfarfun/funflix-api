@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
+import posixpath
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
+import httpx
 from authlib.integrations.base_client.errors import OAuthError
 from authlib.integrations.starlette_client import OAuth
 from fastapi import APIRouter, HTTPException, Request
@@ -23,6 +26,8 @@ from funflix_api.config import config_value
 from funflix_api.deps import SessionDep, session_store
 
 router = APIRouter(prefix="/auth/oidc", tags=["auth"])
+logger = logging.getLogger(__name__)
+_MAX_NEXT_LENGTH = 512
 
 
 @dataclass(frozen=True)
@@ -95,11 +100,22 @@ def configure(app: Starlette, file_config: dict[str, Any]) -> bool:
 
 
 def _next_path(value: str) -> str:
-    return (
-        value
-        if value.startswith("/web/") and not value.startswith("//") and "\\" not in value
-        else "/web/"
-    )
+    if (
+        not value
+        or len(value) > _MAX_NEXT_LENGTH
+        or not value.startswith("/web/")
+        or value.startswith("//")
+        or "\\" in value
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+    ):
+        return "/web/"
+    parts = urlsplit(value)
+    if parts.scheme or parts.netloc:
+        return "/web/"
+    normalized = posixpath.normpath(parts.path)
+    if normalized != "/web" and not normalized.startswith("/web/"):
+        return "/web/"
+    return value
 
 
 def _username(issuer: str, subject: str, preferred: str) -> str:
@@ -119,7 +135,11 @@ async def oidc_login(request: Request, next: str = "/web/") -> RedirectResponse:
     if config is None:
         raise HTTPException(404, "未配置单点登录")
     request.session["sso_next"] = _next_path(next)
-    return await request.app.state.oidc_client.authorize_redirect(request, config.redirect_uri)
+    try:
+        return await request.app.state.oidc_client.authorize_redirect(request, config.redirect_uri)
+    except httpx.HTTPError as err:
+        logger.warning("OIDC authorize_redirect 失败：%s", err)
+        raise HTTPException(502, "单点登录服务暂不可用") from err
 
 
 @router.get("/callback")
@@ -131,6 +151,9 @@ async def oidc_callback(request: Request, session: SessionDep) -> RedirectRespon
         token = await request.app.state.oidc_client.authorize_access_token(request)
     except (OAuthError, JoseError) as err:
         raise HTTPException(400, "单点登录校验失败") from err
+    except httpx.HTTPError as err:
+        logger.warning("OIDC authorize_access_token 失败：%s", err)
+        raise HTTPException(502, "单点登录服务暂不可用") from err
     claims = token.get("userinfo")
     if (
         not token.get("id_token")
@@ -164,6 +187,8 @@ async def oidc_callback(request: Request, session: SessionDep) -> RedirectRespon
             if user is None:
                 raise
     if not user.is_active:
+        session_store.logout(request)
+        request.session.pop("sso_next", None)
         raise HTTPException(403, "账号已停用")
     if user.role != role:
         user.role = role

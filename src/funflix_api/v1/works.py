@@ -114,21 +114,24 @@ async def list_popular_tags(
     _: CurrentUserDep,
     limit: int = Query(default=24, ge=1, le=100),
 ) -> list[PopularTagOut]:
-    """返回热门标签，供检索页快速发现题材/地区。"""
+    """返回热门标签，供检索页快速发现题材/地区。统一缓存 Top 100 后按需切片。"""
     cache = getattr(request.app.state, "stats_cache", None)
 
-    async def _load() -> list[PopularTagOut]:
+    async def _load_all() -> list[PopularTagOut]:
         rows = await session.scalars(
             select(Tag)
             .where(Tag.media_count > 0)
             .order_by(Tag.media_count.desc(), Tag.name)
-            .limit(limit)
+            .limit(100)
         )
         return [PopularTagOut.model_validate(t) for t in rows]
 
     if cache is None:
-        return await _load()
-    return await cache.get_or_load(f"popular_tags:{limit}", _load)
+        tags = await _load_all()
+        return tags[:limit]
+    await session.rollback()
+    tags = await cache.get_or_load("popular_tags", _load_all)
+    return tags[:limit]
 
 
 @router.get("/{work_id}", response_model=WorkDetail)
@@ -191,83 +194,96 @@ async def get_work(work_id: uuid.UUID, session: SessionDep, _: CurrentUserDep) -
     # 标签挂在季上，但题材/地区描述的是整部剧 —— 跨季取并集。
     # `Work` 上没有 tags 关系，所以单独查出来再塞进出参，不走 model_validate。
     detail = WorkDetail.model_validate(work)
-    detail.tags = [
-        TagOut.model_validate(t)
-        for t in await session.scalars(
-            select(Tag)
-            .join(media_tag, media_tag.c.tag_id == Tag.id)
-            .join(Media, Media.id == media_tag.c.media_id)
-            .where(Media.work_id == work_id)
-            .distinct()
-            .order_by(Tag.kind, Tag.name)
-        )
-    ]
+    if season_ids:
+        detail.tags = [
+            TagOut.model_validate(t)
+            for t in await session.scalars(
+                select(Tag)
+                .join(media_tag, media_tag.c.tag_id == Tag.id)
+                .where(media_tag.c.media_id.in_(season_ids))
+                .distinct()
+                .order_by(Tag.kind, Tag.name)
+            )
+        ]
+    else:
+        detail.tags = []
     return detail
 
 
 @router.get("/{work_id}/related", response_model=list[WorkSummary])
 async def list_related_works(
     work_id: uuid.UUID,
+    request: Request,
     session: SessionDep,
     _: CurrentUserDep,
     limit: int = Query(default=8, ge=1, le=20),
 ) -> list[WorkSummary]:
     """推荐相关作品：优先按重合标签数排序，无标签或不足时按同类型热门作品补齐。"""
-    work = await session.get(Work, work_id)
-    if work is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="作品不存在")
+    cache = getattr(request.app.state, "stats_cache", None)
 
-    tag_ids = list(
-        await session.scalars(
-            select(media_tag.c.tag_id)
-            .join(Media, Media.id == media_tag.c.media_id)
-            .where(Media.work_id == work_id)
-            .distinct()
-        )
-    )
+    async def _load_all() -> list[WorkSummary]:
+        work = await session.get(Work, work_id)
+        if work is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="作品不存在")
 
-    picked: list[Work] = []
-    seen_ids: set[uuid.UUID] = {work_id}
-
-    if tag_ids:
-        overlap = func.count(func.distinct(media_tag.c.tag_id))
-        by_tags = list(
+        tag_ids = list(
             await session.scalars(
-                select(Work)
-                .join(Media, Media.work_id == Work.id)
-                .join(media_tag, media_tag.c.media_id == Media.id)
-                .where(
-                    Work.id != work_id,
-                    Work.media_type == work.media_type,
-                    media_tag.c.tag_id.in_(tag_ids),
-                )
-                .group_by(Work.id)
-                .order_by(overlap.desc(), Work.valid_resource_count.desc(), Work.id.desc())
-                .limit(limit)
+                select(media_tag.c.tag_id)
+                .join(Media, Media.id == media_tag.c.media_id)
+                .where(Media.work_id == work_id)
+                .distinct()
             )
         )
-        for item in by_tags:
-            picked.append(item)
-            seen_ids.add(item.id)
 
-    if len(picked) < limit:
-        remaining = limit - len(picked)
-        fallback = list(
-            await session.scalars(
-                select(Work)
-                .where(
-                    Work.id.notin_(seen_ids),
-                    Work.media_type == work.media_type,
-                    Work.resource_count > 0,
+        max_related = 20
+        picked: list[Work] = []
+        seen_ids: set[uuid.UUID] = {work_id}
+
+        if tag_ids:
+            overlap = func.count(func.distinct(media_tag.c.tag_id))
+            by_tags = list(
+                await session.scalars(
+                    select(Work)
+                    .join(Media, Media.work_id == Work.id)
+                    .join(media_tag, media_tag.c.media_id == Media.id)
+                    .where(
+                        Work.id != work_id,
+                        Work.media_type == work.media_type,
+                        Work.resource_count > 0,
+                        media_tag.c.tag_id.in_(tag_ids),
+                    )
+                    .group_by(Work.id)
+                    .order_by(overlap.desc(), Work.valid_resource_count.desc(), Work.id.desc())
+                    .limit(max_related)
                 )
-                .order_by(
-                    Work.valid_resource_count.desc(),
-                    Work.resource_count.desc(),
-                    Work.id.desc(),
-                )
-                .limit(remaining)
             )
-        )
-        picked.extend(fallback)
+            for item in by_tags:
+                picked.append(item)
+                seen_ids.add(item.id)
 
-    return [WorkSummary.model_validate(item) for item in picked]
+        if len(picked) < max_related:
+            remaining = max_related - len(picked)
+            fallback = list(
+                await session.scalars(
+                    select(Work)
+                    .where(
+                        Work.id.notin_(seen_ids),
+                        Work.media_type == work.media_type,
+                        Work.resource_count > 0,
+                    )
+                    .order_by(
+                        Work.valid_resource_count.desc(),
+                        Work.resource_count.desc(),
+                        Work.id.desc(),
+                    )
+                    .limit(remaining)
+                )
+            )
+            picked.extend(fallback)
+
+        return [WorkSummary.model_validate(item) for item in picked]
+
+    if cache is None:
+        return (await _load_all())[:limit]
+    await session.rollback()
+    return (await cache.get_or_load(f"related:{work_id}", _load_all))[:limit]

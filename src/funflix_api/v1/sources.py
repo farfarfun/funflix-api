@@ -7,9 +7,11 @@
 
 from __future__ import annotations
 
+import ipaddress
 import uuid
+from urllib.parse import urlsplit
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, Request, status
 from funflix.base.enums import ParseStatus, SourceType
 from funflix.models import Extraction, RawDocument, Resource, Source
 from funflix.schemas.raw import Page
@@ -24,6 +26,7 @@ from funflix.services.collect.registry import detect_source, get_collector, supp
 from funflix.services.collect.runner import collect_source
 from funflix.worker.tasks import run_parse_once
 from sqlalchemy import delete, func, select, update
+from sqlalchemy.exc import IntegrityError
 
 from funflix_api.deps import AdminUserDep, PageDep, SessionDep
 
@@ -77,13 +80,63 @@ async def list_supported(_: AdminUserDep) -> list[SourceType]:
     return supported_source_types()
 
 
+def _validate_source_url(raw_url: str) -> None:
+    """拒绝明显指向本机、链路本地或私网的 URL，防 SSRF。"""
+    candidate = raw_url.strip()
+    if "://" not in candidate:
+        return
+    try:
+        parts = urlsplit(candidate)
+    except ValueError as err:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="采集源地址格式无效",
+        ) from err
+    if parts.scheme.lower() not in ("http", "https"):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="采集源地址仅支持 http 或 https 协议",
+        )
+    host = (parts.hostname or "").strip().lower()
+    if not host or host in ("localhost", "localhost.localdomain") or host.endswith(".local"):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="禁止登记本机或局域网地址作为采集源",
+        )
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return
+    if (
+        addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="禁止登记内网、回环或保留 IP 作为采集源",
+        )
+
+
+def _invalidate_stats(request: Request) -> None:
+    cache = getattr(request.app.state, "stats_cache", None)
+    if cache is not None:
+        cache.clear()
+
+
 @router.post("", response_model=SourceOut, status_code=status.HTTP_201_CREATED)
-async def create_source(payload: SourceCreate, session: SessionDep, _: AdminUserDep) -> SourceOut:
+async def create_source(
+    payload: SourceCreate, request: Request, session: SessionDep, _: AdminUserDep
+) -> SourceOut:
     """登记一个采集源。
 
     同一个源（source_type + identifier）重复登记会返回 409 而不是建重复行 ——
     否则两条记录各持一份水位，会把同一批消息采两遍。
     """
+    _validate_source_url(payload.url)
     source_type = payload.source_type
     identifier = payload.identifier
 
@@ -91,7 +144,7 @@ async def create_source(payload: SourceCreate, session: SessionDep, _: AdminUser
         detected = detect_source(payload.url)
         if detected is None:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=(
                     f"无法从 {payload.url!r} 识别采集源，"
                     f"请显式指定 source_type 与 identifier。"
@@ -103,7 +156,7 @@ async def create_source(payload: SourceCreate, session: SessionDep, _: AdminUser
 
     if get_collector(source_type) is None:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=f"暂不支持 {source_type.value} 类型的采集",
         )
 
@@ -127,8 +180,16 @@ async def create_source(payload: SourceCreate, session: SessionDep, _: AdminUser
         cursor_message_id=payload.cursor_message_id,
     )
     session.add(source)
-    await session.commit()
+    try:
+        await session.commit()
+    except IntegrityError as err:
+        await session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"采集源已存在：{source_type.value}/{identifier}",
+        ) from err
     await session.refresh(source)
+    _invalidate_stats(request)
     # 刚登记的源不可能有任何原始文本/资源，SourceOut 的统计字段默认值就是 0，
     # 跳过统计查询
     return SourceOut.model_validate(source)
@@ -148,7 +209,9 @@ async def list_sources(
     if source_type is not None:
         conditions.append(Source.source_type == source_type)
 
-    total = await session.scalar(select(func.count()).select_from(Source).where(*conditions))
+    total = await session.scalar(select(func.count()).select_from(Source).where(*conditions)) or 0
+    if total == 0 or paging.offset >= total:
+        return Page[SourceOut](items=[], total=total, page=paging.page, size=paging.size)
     rows = list(
         await session.scalars(
             select(Source)
@@ -161,7 +224,7 @@ async def list_sources(
     stats = await _source_stats(session, [r.id for r in rows])
     return Page[SourceOut](
         items=[_with_stats(r, stats[r.id]) for r in rows],
-        total=total or 0,
+        total=total,
         page=paging.page,
         size=paging.size,
     )
@@ -196,11 +259,14 @@ async def update_source(
 
 
 @router.delete("/{source_id}", status_code=status.HTTP_204_NO_CONTENT, response_model=None)
-async def delete_source(source_id: uuid.UUID, session: SessionDep, _: AdminUserDep) -> None:
+async def delete_source(
+    source_id: uuid.UUID, request: Request, session: SessionDep, _: AdminUserDep
+) -> None:
     """删除采集源。已采集的原始文本会保留（source_id 置空）。"""
     source = await _get_or_404(session, source_id)
     await session.delete(source)
     await session.commit()
+    _invalidate_stats(request)
 
 
 @router.post(
@@ -214,7 +280,9 @@ async def reset_source_cursor(source_id: uuid.UUID, session: SessionDep, _: Admi
 
 
 @router.post("/{source_id}/reset-parse", response_model=int)
-async def reset_source_parse(source_id: uuid.UUID, session: SessionDep, _: AdminUserDep) -> int:
+async def reset_source_parse(
+    source_id: uuid.UUID, request: Request, session: SessionDep, _: AdminUserDep
+) -> int:
     """清除该源的抽取缓存，并把全部原始文本重新放回解析队列。"""
     source = await _get_or_404(session, source_id)
     document_ids = select(RawDocument.id).where(RawDocument.source_id == source.id)
@@ -232,17 +300,19 @@ async def reset_source_parse(source_id: uuid.UUID, session: SessionDep, _: Admin
         )
     )
     await session.commit()
+    _invalidate_stats(request)
     return result.rowcount or 0
 
 
 @router.post("/{source_id}/collect", response_model=CollectReportOut)
 async def trigger_collect(
-    source_id: uuid.UUID, session: SessionDep, _: AdminUserDep
+    source_id: uuid.UUID, request: Request, session: SessionDep, _: AdminUserDep
 ) -> CollectReportOut:
     """立即采集一次（同步执行，便于接入时观察结果）。"""
     source = await _get_or_404(session, source_id)
     report = await collect_source(session, source)
     await session.commit()
+    _invalidate_stats(request)
     return CollectReportOut(
         source_id=report.source_id,
         ok=report.ok,
@@ -260,7 +330,7 @@ async def trigger_collect(
 
 @router.post("/{source_id}/parse", response_model=SourceParseReportOut)
 async def trigger_parse(
-    source_id: uuid.UUID, session: SessionDep, _: AdminUserDep
+    source_id: uuid.UUID, request: Request, session: SessionDep, _: AdminUserDep
 ) -> SourceParseReportOut:
     """立即解析该源一批待处理的原始文本（同步执行，单批，不排空整条队列）。
 
@@ -269,6 +339,7 @@ async def trigger_parse(
     """
     source = await _get_or_404(session, source_id)
     report = await run_parse_once(session, source_id=source.id, limit=_PARSE_TRIGGER_LIMIT)
+    _invalidate_stats(request)
     remaining = await session.scalar(
         select(func.count())
         .select_from(RawDocument)

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import uuid
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
@@ -27,11 +28,13 @@ from sqlalchemy import func, select
 from funflix_api.deps import AdminUserDep, SessionDep
 
 router = APIRouter(prefix="/jobs", tags=["jobs"])
+logger = logging.getLogger(__name__)
 
 JobKind = Literal["collect", "parse", "verify"]
 JobStatus = Literal["queued", "running", "succeeded", "failed"]
 
 _MAX_HISTORY = 100
+_MAX_ERROR_LENGTH = 200
 _JOB_CONCURRENCY = 4
 _PARSE_JOB_LIMIT = 500
 _VERIFY_JOB_LIMIT = 500
@@ -80,15 +83,28 @@ class AdminJobManager:
             self._jobs.pop(job_id, None)
         return len(to_remove)
 
-    async def shutdown(self) -> None:
-        """服务关闭时取消仍在运行的后台运维任务，避免进程退出告警。"""
+    async def shutdown(self, *, timeout: float = 10.0) -> None:
+        """服务关闭时取消仍在运行的后台运维任务，并在超时内等待收尾。"""
         tasks = list(self._tasks)
         for task in tasks:
             task.cancel()
-        for task in tasks:
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await task
+        if tasks:
+            with contextlib.suppress(TimeoutError, asyncio.CancelledError, Exception):
+                await asyncio.wait_for(
+                    asyncio.gather(*tasks, return_exceptions=True),
+                    timeout=timeout,
+                )
         self._tasks.clear()
+
+    def _evict_finished_if_needed(self) -> None:
+        """仅淘汰已终结的旧记录，绝不淘汰仍在排队/执行中的活跃任务。"""
+        if len(self._jobs) <= _MAX_HISTORY:
+            return
+        for job_id, existing in list(self._jobs.items()):
+            if len(self._jobs) <= _MAX_HISTORY:
+                break
+            if existing.status in ("succeeded", "failed"):
+                self._jobs.pop(job_id, None)
 
     def submit(
         self,
@@ -112,27 +128,35 @@ class AdminJobManager:
             created_at=utcnow(),
         )
         self._jobs[job.id] = job
-        while len(self._jobs) > _MAX_HISTORY:
-            oldest_id, _ = self._jobs.popitem(last=False)
-            self._active_keys = {k: v for k, v in self._active_keys.items() if v != oldest_id}
+        self._evict_finished_if_needed()
         self._active_keys[dedupe_key] = job.id
 
         async def _run() -> None:
-            async with self._sem:
-                job.status = "running"
-                job.started_at = utcnow()
-                try:
+            try:
+                async with self._sem:
+                    job.status = "running"
+                    job.started_at = utcnow()
                     job.summary = await runner()
                     job.status = "succeeded"
                     if self._on_complete is not None:
                         self._on_complete()
-                except Exception as exc:
-                    job.error = str(exc) or type(exc).__name__
-                    job.status = "failed"
-                finally:
-                    job.finished_at = utcnow()
-                    if self._active_keys.get(dedupe_key) == job.id:
-                        self._active_keys.pop(dedupe_key, None)
+            except asyncio.CancelledError:
+                job.error = "任务已取消"
+                job.status = "failed"
+                raise
+            except Exception as exc:
+                logger.exception("后台运维任务失败 kind=%s target=%s id=%s", kind, target, job.id)
+                raw_msg = str(exc).strip() or type(exc).__name__
+                job.error = (
+                    raw_msg
+                    if len(raw_msg) <= _MAX_ERROR_LENGTH
+                    else f"{raw_msg[:_MAX_ERROR_LENGTH]}…"
+                )
+                job.status = "failed"
+            finally:
+                job.finished_at = utcnow()
+                if self._active_keys.get(dedupe_key) == job.id:
+                    self._active_keys.pop(dedupe_key, None)
 
         task = asyncio.create_task(_run(), name=f"funflix-job-{kind}-{job.id[:8]}")
         self._tasks.add(task)

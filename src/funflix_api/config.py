@@ -8,7 +8,7 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 def default_server_config_path() -> Path:
@@ -56,10 +56,17 @@ def config_value(config: dict[str, Any], key: str) -> Any:
 
 
 class SessionConfig(BaseModel):
-    session_secret: str = Field(default_factory=lambda: secrets.token_hex(32))
+    session_secret: str = Field(default_factory=lambda: secrets.token_hex(32), min_length=16)
     session_max_age: int = Field(default=60 * 60 * 24 * 30, gt=0)
     session_cookie_secure: bool = False
     ephemeral_secret: bool = False
+
+    @field_validator("session_secret")
+    @classmethod
+    def _validate_secret_not_blank(cls, value: str) -> str:
+        if len(value.strip()) < 16:
+            raise ValueError("session_secret 长度不能少于 16 个非空白字符")
+        return value
 
 
 def load_session_config(config: dict[str, Any]) -> SessionConfig:
@@ -71,6 +78,18 @@ def load_session_config(config: dict[str, Any]) -> SessionConfig:
     if "session_secret" not in values:
         values["ephemeral_secret"] = True
     return SessionConfig.model_validate(values)
+
+
+def load_auth_rate_limit(config: dict[str, Any]) -> int:
+    """登录/注册接口单 IP 每分钟限流阈值，防暴力破解。0 表示关闭。"""
+    raw = config_value(config, "auth_rate_limit_per_minute")
+    if raw is None:
+        return 30
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return 30
+    return max(0, val)
 
 
 def load_stats_cache_ttl(config: dict[str, Any]) -> float:

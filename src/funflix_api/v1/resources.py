@@ -187,4 +187,7 @@ async def recheck_resource(
     await check_resource(session, resource, limiter=limiter)
     await session.commit()
     await session.refresh(resource)
+    cache = getattr(request.app.state, "stats_cache", None)
+    if cache is not None:
+        cache.clear()
     return await _build_resource_detail(session, resource)

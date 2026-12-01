@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -24,36 +25,77 @@ router = APIRouter(prefix="/stats", tags=["stats"])
 
 
 class StatsCache:
-    """进程内短 TTL + 单飞统计缓存，按 key 隔离 full / providers 两类视图。"""
+    """进程内短 TTL + 单飞统计缓存，有界 LRU 防止动态 key 泄漏内存与锁。"""
 
-    def __init__(self, ttl_seconds: float = 15.0) -> None:
+    def __init__(self, ttl_seconds: float = 15.0, max_entries: int = 256) -> None:
         self.ttl_seconds = max(0.0, ttl_seconds)
-        self._entries: dict[str, tuple[float, Any]] = {}
+        self.max_entries = max(1, max_entries)
+        self._entries: OrderedDict[str, tuple[float, Any]] = OrderedDict()
         self._locks: dict[str, asyncio.Lock] = {}
+
+    def get_fresh(self, key: str) -> tuple[bool, Any]:
+        if self.ttl_seconds <= 0 or key not in self._entries:
+            return False, None
+        expires_at, value = self._entries[key]
+        if time.monotonic() < expires_at:
+            self._entries.move_to_end(key)
+            return True, value
+        self._entries.pop(key, None)
+        return False, None
+
+    def set_value(self, key: str, value: Any) -> None:
+        if self.ttl_seconds <= 0:
+            return
+        self._entries[key] = (time.monotonic() + self.ttl_seconds, value)
+        self._entries.move_to_end(key)
+        while len(self._entries) > self.max_entries:
+            evicted, _ = self._entries.popitem(last=False)
+            lock = self._locks.get(evicted)
+            if lock is not None and not lock.locked():
+                self._locks.pop(evicted, None)
 
     async def get_or_load(
         self, key: str, loader: Callable[[], Awaitable[Any]], *, refresh: bool = False
     ) -> Any:
         if self.ttl_seconds <= 0:
             return await loader()
-        now = time.monotonic()
-        if not refresh and key in self._entries:
-            expires_at, value = self._entries[key]
-            if now < expires_at:
+        if not refresh:
+            hit, value = self.get_fresh(key)
+            if hit:
                 return value
         lock = self._locks.setdefault(key, asyncio.Lock())
         async with lock:
-            now = time.monotonic()
-            if not refresh and key in self._entries:
-                expires_at, value = self._entries[key]
-                if now < expires_at:
+            if not refresh:
+                hit, value = self.get_fresh(key)
+                if hit:
                     return value
             value = await loader()
-            self._entries[key] = (time.monotonic() + self.ttl_seconds, value)
+            self.set_value(key, value)
             return value
 
     def clear(self) -> None:
         self._entries.clear()
+        for key, lock in list(self._locks.items()):
+            if not lock.locked():
+                self._locks.pop(key, None)
+
+
+def _derive_provider_stats(full: PipelineStatsOut) -> dict[str, dict[str, int]]:
+    """从完整 PipelineStats 派生各网盘状态分布，避免重复全表扫描。"""
+    buckets: dict[str, dict[str, int]] = {}
+    for provider, by_status in full.resource_by_provider_check.items():
+        total = sum(by_status.values())
+        valid = by_status.get("valid", 0)
+        unchecked = by_status.get("unchecked", 0)
+        invalid = by_status.get("invalid", 0)
+        buckets[provider] = {
+            "total": total,
+            "valid": valid,
+            "unchecked": unchecked,
+            "invalid": invalid,
+            "other": total - valid - unchecked - invalid,
+        }
+    return buckets
 
 
 @router.get("", response_model=PipelineStatsOut)
@@ -67,10 +109,15 @@ async def get_stats(
     cache: StatsCache | None = getattr(request.app.state, "stats_cache", None)
 
     async def _load() -> PipelineStatsOut:
-        return PipelineStatsOut.model_validate(await collect_stats(session))
+        result = PipelineStatsOut.model_validate(await collect_stats(session))
+        if cache is not None:
+            cache.set_value("providers", _derive_provider_stats(result))
+        return result
 
     if cache is None:
         return await _load()
+    # 释放鉴权查询打开的只读事务，避免等待单飞锁期间长期占住数据库连接池（IDLE IN TRANSACTION）
+    await session.rollback()
     return await cache.get_or_load("full", _load, refresh=refresh)
 
 
@@ -89,4 +136,5 @@ async def get_provider_stats(
 
     if cache is None:
         return await _load()
+    await session.rollback()
     return await cache.get_or_load("providers", _load, refresh=refresh)

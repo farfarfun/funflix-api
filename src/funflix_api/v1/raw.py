@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, Query, Request, status
 from funflix.base.enums import ParseStatus, SourceType
 from funflix.models import Extraction, RawDocument
 from funflix.schemas.raw import (
@@ -20,6 +20,7 @@ from funflix.services.extract.registry import default_extractor_for, get_extract
 from funflix.services.extract.runner import parse_document
 from funflix.services.ingest import IngestOutcome, ingest_document, ingest_many
 from sqlalchemy import delete, func, select
+from sqlalchemy.orm import defer
 
 from funflix_api.deps import AdminUserDep, PageDep, SessionDep, SettingsDep
 
@@ -46,9 +47,16 @@ def _guard_length(content: str, settings: SettingsDep) -> None:
         )
 
 
+def _invalidate_stats(request: Request) -> None:
+    cache = getattr(request.app.state, "stats_cache", None)
+    if cache is not None:
+        cache.clear()
+
+
 @router.post("", response_model=IngestResult, status_code=status.HTTP_201_CREATED)
 async def create_raw_document(
     payload: RawDocumentCreate,
+    request: Request,
     session: SessionDep,
     settings: SettingsDep,
     _: AdminUserDep,
@@ -60,12 +68,14 @@ async def create_raw_document(
     _guard_length(payload.content, settings)
     outcome = await ingest_document(session, payload)
     await session.commit()
+    _invalidate_stats(request)
     return _to_result(outcome)
 
 
 @router.post("/bulk", response_model=BatchIngestResult, status_code=status.HTTP_201_CREATED)
 async def create_raw_documents(
     payload: RawDocumentBatchCreate,
+    request: Request,
     session: SessionDep,
     settings: SettingsDep,
     _: AdminUserDep,
@@ -81,6 +91,7 @@ async def create_raw_documents(
 
     outcomes = await ingest_many(session, payload.items)
     await session.commit()
+    _invalidate_stats(request)
 
     results = [_to_result(o) for o in outcomes]
     duplicated = sum(1 for r in results if r.duplicated)
@@ -99,9 +110,9 @@ async def list_raw_documents(
     _: AdminUserDep,
     parse_status: ParseStatus | None = None,
     source_type: SourceType | None = None,
-    source_name: str | None = None,
+    source_name: str | None = Query(default=None, max_length=128),
 ) -> Page[RawDocumentSummary]:
-    """按状态 / 来源翻页查看原始文本，不返回全文。"""
+    """按状态 / 来源翻页查看原始文本，不返回全文（defer content/extra 大列）。"""
     conditions = []
     if parse_status is not None:
         conditions.append(RawDocument.parse_status == parse_status)
@@ -110,9 +121,18 @@ async def list_raw_documents(
     if source_name is not None and source_name.strip():
         conditions.append(RawDocument.source_name.icontains(source_name.strip(), autoescape=True))
 
-    total = await session.scalar(select(func.count()).select_from(RawDocument).where(*conditions))
+    total = (
+        await session.scalar(select(func.count()).select_from(RawDocument).where(*conditions)) or 0
+    )
+    if total == 0 or paging.offset >= total:
+        return Page[RawDocumentSummary](items=[], total=total, page=paging.page, size=paging.size)
     rows = await session.scalars(
         select(RawDocument)
+        .options(
+            defer(RawDocument.content),
+            defer(RawDocument.extra),
+            defer(RawDocument.parse_error),
+        )
         .where(*conditions)
         .order_by(RawDocument.id.desc())
         .offset(paging.offset)
@@ -120,7 +140,7 @@ async def list_raw_documents(
     )
     return Page[RawDocumentSummary](
         items=[RawDocumentSummary.model_validate(r) for r in rows],
-        total=total or 0,
+        total=total,
         page=paging.page,
         size=paging.size,
     )
@@ -138,7 +158,7 @@ async def get_raw_document(
 
 @router.post("/{doc_id}/reparse", response_model=RawDocumentOut)
 async def reparse_raw_document(
-    doc_id: uuid.UUID, session: SessionDep, _: AdminUserDep
+    doc_id: uuid.UUID, request: Request, session: SessionDep, _: AdminUserDep
 ) -> RawDocumentOut:
     """清除该条原始文本的抽取缓存并立即按默认抽取器重新解析。"""
     doc = await session.get(RawDocument, doc_id)
@@ -154,4 +174,5 @@ async def reparse_raw_document(
     await parse_document(session, doc, extractor, force=True)
     await session.commit()
     await session.refresh(doc)
+    _invalidate_stats(request)
     return RawDocumentOut.model_validate(doc)
