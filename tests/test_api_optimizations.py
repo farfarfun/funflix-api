@@ -657,3 +657,56 @@ class TestApiOptimizations:
             await asyncio.sleep(0.02)
         assert polled["status"] == "succeeded"
         assert "修复季计数 1/1" in polled["summary"]
+
+    async def test_stats_cache_swr_serves_stale_and_revalidates_in_background(self) -> None:
+        from funflix_api.v1.stats import StatsCache
+
+        cache = StatsCache(ttl_seconds=0.03, stale_ttl_seconds=5.0)
+        calls = 0
+
+        async def _load() -> int:
+            nonlocal calls
+            calls += 1
+            return calls
+
+        first = await cache.get_or_load("k", _load, background_loader=_load)
+        assert first == 1
+        await asyncio.sleep(0.05)
+
+        # 软过期后应立刻返回旧值 1，并在后台异步刷新为 2
+        stale = await cache.get_or_load("k", _load, background_loader=_load)
+        assert stale == 1
+        await asyncio.sleep(0.05)
+
+        fresh = await cache.get_or_load("k", _load, background_loader=_load)
+        assert fresh == 2
+        await cache.shutdown()
+
+    async def test_sources_server_side_failing_filter_and_stats_cache(
+        self, admin_client, session
+    ) -> None:
+        from funflix.models import Source
+
+        s_ok = (
+            await admin_client.post("/api/v1/sources", json={"url": "https://t.me/s/test_src_ok"})
+        ).json()
+        s_bad = (
+            await admin_client.post("/api/v1/sources", json={"url": "https://t.me/s/test_src_bad"})
+        ).json()
+        import uuid
+
+        bad_row = await session.get(Source, uuid.UUID(s_bad["id"]))
+        bad_row.consecutive_failures = 3
+        await session.commit()
+
+        all_page = (await admin_client.get("/api/v1/sources", params={"size": 10})).json()
+        assert all_page["total"] == 2
+        assert all_page["failing_count"] == 1
+
+        failing_page = (
+            await admin_client.get("/api/v1/sources", params={"failing_only": "true", "size": 10})
+        ).json()
+        assert failing_page["total"] == 1
+        assert failing_page["failing_count"] == 1
+        assert [i["id"] for i in failing_page["items"]] == [s_bad["id"]]
+        assert s_ok["id"] != s_bad["id"]

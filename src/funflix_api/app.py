@@ -187,6 +187,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 await admin_jobs.shutdown()
         except Exception:
             logger.exception("关闭后台运维任务调度器失败")
+        try:
+            stats_cache = getattr(app.state, "stats_cache", None)
+            if stats_cache is not None and hasattr(stats_cache, "shutdown"):
+                await stats_cache.shutdown()
+        except Exception:
+            logger.exception("关闭统计缓存后台刷新任务失败")
         await dispose_engine()
 
 

@@ -95,11 +95,11 @@ def load_auth_rate_limit(config: dict[str, Any]) -> int:
 def load_stats_cache_ttl(config: dict[str, Any]) -> float:
     raw = config_value(config, "stats_cache_ttl_seconds")
     if raw is None:
-        return 15.0
+        return 60.0
     try:
         ttl = float(raw)
     except (TypeError, ValueError):
-        return 15.0
+        return 60.0
     return max(0.0, ttl)
 
 

@@ -449,7 +449,7 @@ wheels = [
 
 [[package]]
 name = "funflix-api"
-version = "1.0.44"
+version = "1.0.45"
 source = { editable = "." }
 dependencies = [
     { name = "authlib" },

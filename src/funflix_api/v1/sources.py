@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import ipaddress
 import uuid
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, HTTPException, Request, status
+from fastapi import APIRouter, HTTPException, Query, Request, status
 from funflix.base.enums import ParseStatus, SourceType
 from funflix.models import Extraction, RawDocument, Resource, Source
 from funflix.schemas.raw import Page
@@ -37,18 +38,50 @@ _ZERO_STATS = {"raw_total": 0, "raw_parsed": 0, "resource_total": 0}
 #: 避免单个源长期占住一个 worker。
 _PARSE_TRIGGER_LIMIT = 500
 
+SourceSort = Literal[
+    "latest",
+    "source_type",
+    "identifier",
+    "total_collected",
+    "last_fetched_at",
+    "enabled",
+]
+SortOrder = Literal["asc", "desc"]
+
+
+class SourcePageOut(Page[SourceOut]):
+    """采集源分页出参，附带当前筛选维度下连续失败的源数量，避免前端为算红点拉全量。"""
+
+    failing_count: int = 0
+
 
 async def _source_stats(
-    session: SessionDep, source_ids: list[uuid.UUID]
+    session: SessionDep,
+    source_ids: list[uuid.UUID],
+    *,
+    cache: object | None = None,
 ) -> dict[uuid.UUID, dict[str, int]]:
-    """按源批量算「原始文本数 / 已解析数 / 解析出资源数」，避免逐源查询（N+1）。"""
-    stats = {sid: dict(_ZERO_STATS) for sid in source_ids}
-    if not source_ids:
+    """按源批量算「原始文本数 / 已解析数 / 解析出资源数」，并按单源粒度复用缓存。"""
+    stats: dict[uuid.UUID, dict[str, int]] = {}
+    missing: list[uuid.UUID] = []
+    get_fresh = getattr(cache, "get_fresh", None)
+    set_value = getattr(cache, "set_value", None)
+
+    for sid in source_ids:
+        if get_fresh is not None:
+            hit, cached = get_fresh(f"source_stats:{sid}")
+            if hit and isinstance(cached, dict):
+                stats[sid] = dict(cached)
+                continue
+        stats[sid] = dict(_ZERO_STATS)
+        missing.append(sid)
+
+    if not missing:
         return stats
 
     raw_rows = await session.execute(
         select(RawDocument.source_id, RawDocument.parse_status, func.count())
-        .where(RawDocument.source_id.in_(source_ids))
+        .where(RawDocument.source_id.in_(missing))
         .group_by(RawDocument.source_id, RawDocument.parse_status)
     )
     for source_id, parse_status, count in raw_rows.all():
@@ -61,11 +94,15 @@ async def _source_stats(
         select(RawDocument.source_id, func.count(Resource.id))
         .select_from(Resource)
         .join(RawDocument, RawDocument.id == Resource.raw_document_id)
-        .where(RawDocument.source_id.in_(source_ids))
+        .where(RawDocument.source_id.in_(missing))
         .group_by(RawDocument.source_id)
     )
     for source_id, count in resource_rows.all():
         stats[source_id]["resource_total"] = count
+
+    if set_value is not None:
+        for sid in missing:
+            set_value(f"source_stats:{sid}", dict(stats[sid]))
 
     return stats
 
@@ -195,38 +232,82 @@ async def create_source(
     return SourceOut.model_validate(source)
 
 
-@router.get("", response_model=Page[SourceOut])
+def _source_order_by(sort: SourceSort, order: SortOrder):
+    desc = order == "desc"
+    if sort == "source_type":
+        col = Source.source_type
+    elif sort == "identifier":
+        col = func.coalesce(Source.title, Source.identifier)
+    elif sort == "total_collected":
+        col = Source.total_collected
+    elif sort == "last_fetched_at":
+        col = Source.last_fetched_at
+    elif sort == "enabled":
+        col = Source.enabled
+    else:
+        return [Source.id.desc() if desc else Source.id.asc()]
+    primary = col.desc().nulls_last() if desc else col.asc().nulls_last()
+    return [primary, Source.id.desc()]
+
+
+@router.get("", response_model=SourcePageOut)
 async def list_sources(
+    request: Request,
     session: SessionDep,
     paging: PageDep,
     _: AdminUserDep,
     enabled: bool | None = None,
     source_type: SourceType | None = None,
-) -> Page[SourceOut]:
-    conditions = []
+    failing_only: bool = Query(default=False, description="仅查看连续失败次数 > 0 的异常采集源"),
+    sort: Annotated[SourceSort, Query(description="排序列")] = "latest",
+    order: Annotated[SortOrder, Query(description="排序方向：asc / desc")] = "desc",
+    refresh: bool = Query(default=False, description="强制穿透单源统计缓存"),
+) -> SourcePageOut:
+    base_conditions = []
     if enabled is not None:
-        conditions.append(Source.enabled == enabled)
+        base_conditions.append(Source.enabled == enabled)
     if source_type is not None:
-        conditions.append(Source.source_type == source_type)
+        base_conditions.append(Source.source_type == source_type)
+
+    failing_count = (
+        await session.scalar(
+            select(func.count())
+            .select_from(Source)
+            .where(*base_conditions, Source.consecutive_failures > 0)
+        )
+        or 0
+    )
+
+    conditions = list(base_conditions)
+    if failing_only:
+        conditions.append(Source.consecutive_failures > 0)
 
     total = await session.scalar(select(func.count()).select_from(Source).where(*conditions)) or 0
     if total == 0 or paging.offset >= total:
-        return Page[SourceOut](items=[], total=total, page=paging.page, size=paging.size)
+        return SourcePageOut(
+            items=[],
+            total=total,
+            page=paging.page,
+            size=paging.size,
+            failing_count=failing_count,
+        )
     rows = list(
         await session.scalars(
             select(Source)
             .where(*conditions)
-            .order_by(Source.id.desc())
+            .order_by(*_source_order_by(sort, order))
             .offset(paging.offset)
             .limit(paging.size)
         )
     )
-    stats = await _source_stats(session, [r.id for r in rows])
-    return Page[SourceOut](
+    cache = None if refresh else getattr(request.app.state, "stats_cache", None)
+    stats = await _source_stats(session, [r.id for r in rows], cache=cache)
+    return SourcePageOut(
         items=[_with_stats(r, stats[r.id]) for r in rows],
         total=total,
         page=paging.page,
         size=paging.size,
+        failing_count=failing_count,
     )
 
 
@@ -238,15 +319,23 @@ async def _get_or_404(session: SessionDep, source_id: uuid.UUID) -> Source:
 
 
 @router.get("/{source_id}", response_model=SourceOut)
-async def get_source(source_id: uuid.UUID, session: SessionDep, _: AdminUserDep) -> SourceOut:
+async def get_source(
+    source_id: uuid.UUID, request: Request, session: SessionDep, _: AdminUserDep
+) -> SourceOut:
     source = await _get_or_404(session, source_id)
-    stats = await _source_stats(session, [source.id])
+    stats = await _source_stats(
+        session, [source.id], cache=getattr(request.app.state, "stats_cache", None)
+    )
     return _with_stats(source, stats[source.id])
 
 
 @router.patch("/{source_id}", response_model=SourceOut)
 async def update_source(
-    source_id: uuid.UUID, payload: SourceUpdate, session: SessionDep, _: AdminUserDep
+    source_id: uuid.UUID,
+    payload: SourceUpdate,
+    request: Request,
+    session: SessionDep,
+    _: AdminUserDep,
 ) -> SourceOut:
     """修改采集源。把 `cursor_message_id` 回拨即可重采历史。"""
     source = await _get_or_404(session, source_id)
@@ -254,7 +343,9 @@ async def update_source(
         setattr(source, field, value)
     await session.commit()
     await session.refresh(source)
-    stats = await _source_stats(session, [source.id])
+    stats = await _source_stats(
+        session, [source.id], cache=getattr(request.app.state, "stats_cache", None)
+    )
     return _with_stats(source, stats[source.id])
 
 
