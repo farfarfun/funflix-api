@@ -14,23 +14,26 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import Any, Literal
 
-from fastapi import APIRouter, HTTPException, Request, status
+from fastapi import APIRouter, HTTPException, Query, Request, status
 from funflix.base.config import get_settings
 from funflix.base.db import session_scope
 from funflix.base.enums import CHECKABLE_PROVIDERS, ParseStatus, Provider
-from funflix.models import RawDocument, Source, utcnow
+from funflix.models import AdminJob, RawDocument, Source, utcnow
 from funflix.services.collect.runner import collect_source
+from funflix.services.counters import reconcile_counters
+from funflix.services.enrich import enrich_works
 from funflix.services.verify.runner import RateLimiter
 from funflix.worker.tasks import run_parse_once, run_verify_once
-from pydantic import BaseModel
-from sqlalchemy import func, select
+from pydantic import BaseModel, ConfigDict
+from sqlalchemy import delete, func, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from funflix_api.deps import AdminUserDep, SessionDep
 
 router = APIRouter(prefix="/jobs", tags=["jobs"])
 logger = logging.getLogger(__name__)
 
-JobKind = Literal["collect", "parse", "verify"]
+JobKind = Literal["collect", "parse", "verify", "enrich", "reconcile"]
 JobStatus = Literal["queued", "running", "succeeded", "failed"]
 
 _MAX_HISTORY = 100
@@ -41,6 +44,8 @@ _VERIFY_JOB_LIMIT = 500
 
 
 class AdminJobOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     id: str
     kind: JobKind
     target: str
@@ -53,20 +58,55 @@ class AdminJobOut(BaseModel):
     finished_at: datetime | None = None
 
 
+async def _persist_job_snapshot(job: AdminJobOut) -> None:
+    """尽力把任务最新快照写入 admin_job 表，支持多 worker 查询与重启留档。"""
+    try:
+        async with session_scope() as db_session:
+            if db_session is None:
+                return
+            row = await db_session.get(AdminJob, job.id)
+            if row is None:
+                row = AdminJob(
+                    id=job.id,
+                    kind=job.kind,
+                    target=job.target,
+                    target_label=job.target_label,
+                    status=job.status,
+                    summary=job.summary,
+                    error=job.error,
+                    created_at=job.created_at,
+                    started_at=job.started_at,
+                    finished_at=job.finished_at,
+                )
+                db_session.add(row)
+            else:
+                row.status = job.status
+                row.summary = job.summary
+                row.error = job.error
+                row.started_at = job.started_at
+                row.finished_at = job.finished_at
+            await db_session.commit()
+    except Exception:
+        # 测试替身或库尚未迁移时降级为纯内存态，不阻断运维任务执行
+        logger.debug("持久化 admin_job 失败（降级内存态）id=%s", job.id, exc_info=True)
+
+
 class AdminJobManager:
-    """进程内异步运维任务调度器：限制并发、同目标去重、保留最近执行记录。"""
+    """异步运维任务调度器：限制并发、同目标去重、可选数据库持久化留档。"""
 
     def __init__(
         self,
         *,
         max_concurrency: int = _JOB_CONCURRENCY,
         on_complete: Callable[[], None] | None = None,
+        persist: bool = False,
     ) -> None:
         self._sem = asyncio.Semaphore(max_concurrency)
         self._jobs: OrderedDict[str, AdminJobOut] = OrderedDict()
         self._active_keys: dict[str, str] = {}
         self._tasks: set[asyncio.Task[Any]] = set()
         self._on_complete = on_complete
+        self._persist = persist
 
     def list_jobs(self) -> list[AdminJobOut]:
         return list(reversed(self._jobs.values()))
@@ -132,10 +172,14 @@ class AdminJobManager:
         self._active_keys[dedupe_key] = job.id
 
         async def _run() -> None:
+            if self._persist:
+                await _persist_job_snapshot(job)
             try:
                 async with self._sem:
                     job.status = "running"
                     job.started_at = utcnow()
+                    if self._persist:
+                        await _persist_job_snapshot(job)
                     job.summary = await runner()
                     job.status = "succeeded"
                     if self._on_complete is not None:
@@ -157,6 +201,9 @@ class AdminJobManager:
                 job.finished_at = utcnow()
                 if self._active_keys.get(dedupe_key) == job.id:
                     self._active_keys.pop(dedupe_key, None)
+                if self._persist:
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await _persist_job_snapshot(job)
 
         task = asyncio.create_task(_run(), name=f"funflix-job-{kind}-{job.id[:8]}")
         self._tasks.add(task)
@@ -172,24 +219,59 @@ def _get_manager(request: Request) -> AdminJobManager:
     return mgr
 
 
+async def _list_db_jobs(session: AsyncSession) -> list[AdminJobOut]:
+    try:
+        rows = await session.scalars(
+            select(AdminJob).order_by(AdminJob.created_at.desc()).limit(_MAX_HISTORY)
+        )
+        return [AdminJobOut.model_validate(r) for r in rows]
+    except Exception:
+        return []
+
+
 @router.get("", response_model=list[AdminJobOut])
-async def list_jobs(request: Request, _: AdminUserDep) -> list[AdminJobOut]:
-    """列出最近的异步运维任务。"""
-    return _get_manager(request).list_jobs()
+async def list_jobs(request: Request, session: SessionDep, _: AdminUserDep) -> list[AdminJobOut]:
+    """列出最近的异步运维任务（合并内存活跃态与数据库持久历史）。"""
+    mgr = _get_manager(request)
+    merged: dict[str, AdminJobOut] = {j.id: j for j in await _list_db_jobs(session)}
+    for job in mgr.list_jobs():
+        merged[job.id] = job
+    ordered = sorted(merged.values(), key=lambda j: j.created_at, reverse=True)
+    return ordered[:_MAX_HISTORY]
 
 
 @router.delete("", response_model=dict[str, int])
-async def clear_finished_jobs(request: Request, _: AdminUserDep) -> dict[str, int]:
-    """清空已完成/失败的任务历史记录。"""
-    return {"cleared": _get_manager(request).clear_finished()}
+async def clear_finished_jobs(
+    request: Request, session: SessionDep, _: AdminUserDep
+) -> dict[str, int]:
+    """清空已完成/失败的任务历史记录（同步清理内存与数据库）。"""
+    mem_cleared = _get_manager(request).clear_finished()
+    db_cleared = 0
+    try:
+        result = await session.execute(
+            delete(AdminJob).where(AdminJob.status.in_(("succeeded", "failed")))
+        )
+        await session.commit()
+        db_cleared = result.rowcount or 0
+    except Exception:
+        await session.rollback()
+    return {"cleared": max(mem_cleared, db_cleared)}
 
 
 @router.get("/{job_id}", response_model=AdminJobOut)
-async def get_job(job_id: str, request: Request, _: AdminUserDep) -> AdminJobOut:
+async def get_job(
+    job_id: str, request: Request, session: SessionDep, _: AdminUserDep
+) -> AdminJobOut:
     job = _get_manager(request).get_job(job_id)
-    if job is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务不存在")
-    return job
+    if job is not None:
+        return job
+    try:
+        row = await session.get(AdminJob, job_id)
+        if row is not None:
+            return AdminJobOut.model_validate(row)
+    except Exception:
+        pass
+    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务不存在")
 
 
 @router.post(
@@ -298,3 +380,79 @@ async def submit_verify_job(provider: Provider, request: Request, _: AdminUserDe
             return f"校验 {report.claimed} 条，成功 {report.succeeded}，失败 {report.failed}"
 
     return _get_manager(request).submit(kind="verify", target=provider.value, runner=_runner)
+
+
+@router.post(
+    "/works/enrich",
+    response_model=AdminJobOut,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def submit_enrich_job(
+    request: Request,
+    _: AdminUserDep,
+    limit: int = Query(default=50, ge=1, le=500),
+    valid_only: bool = Query(default=True),
+) -> AdminJobOut:
+    """异步触发 TMDB 热门作品海报/简介富化，立即返回 202 与任务 ID。"""
+    settings = get_settings()
+    if not settings.tmdb_api_key:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="未配置 TMDB API Key（FUNFLIX_TMDB_API_KEY 或 funsecret funflix/tmdb/api_key）",
+        )
+
+    async def _runner() -> str:
+        async with session_scope() as bg_session:
+            report = await enrich_works(
+                bg_session,
+                settings=settings,
+                limit=limit,
+                valid_only=valid_only,
+            )
+            if bg_session is not None:
+                await bg_session.commit()
+            if report.scanned == 0:
+                return "没有待富化的热门作品"
+            return (
+                f"扫描 {report.scanned} 部，命中 {report.matched}，"
+                f"更新 {report.updated}，未命中 {report.missed}，异常 {report.errors}"
+            )
+
+    return _get_manager(request).submit(
+        kind="enrich",
+        target="tmdb",
+        target_label="TMDB 元数据富化",
+        runner=_runner,
+    )
+
+
+@router.post(
+    "/db/reconcile-counters",
+    response_model=AdminJobOut,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def submit_reconcile_counters_job(
+    request: Request,
+    _: AdminUserDep,
+    limit: int | None = Query(default=None, ge=1, le=50_000),
+) -> AdminJobOut:
+    """异步对账并修复漂移的 Media/Work 冗余计数。"""
+
+    async def _runner() -> str:
+        async with session_scope() as bg_session:
+            report = await reconcile_counters(bg_session, limit=limit)
+            if bg_session is not None:
+                await bg_session.commit()
+            if report.media_drifted == 0 and report.work_drifted == 0:
+                return "全部冗余计数一致，无需修复"
+            return (
+                f"修复季计数 {report.media_repaired}/{report.media_drifted}，"
+                f"修复作品计数 {report.work_repaired}/{report.work_drifted}"
+            )
+
+    return _get_manager(request).submit(
+        kind="reconcile",
+        target="counters",
+        target_label="冗余计数对账",
+        runner=_runner,
+    )

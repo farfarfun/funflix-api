@@ -13,6 +13,7 @@ from collections import OrderedDict, deque
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Protocol, runtime_checkable
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -93,6 +94,13 @@ def _is_detail_path(path: str, api_prefix: str) -> bool:
     except ValueError:
         return False
     return True
+
+
+@runtime_checkable
+class RateLimiterBackend(Protocol):
+    """HTTP 接口限流器协议，默认进程内滑动窗口，多副本部署时可替换为 Redis 实现。"""
+
+    def check(self, key: str) -> tuple[bool, int]: ...
 
 
 class _SlidingWindowLimiter:
@@ -199,7 +207,7 @@ def create_app(config: Path | None = None) -> FastAPI:
     )
     app.state.stats_cache = StatsCache(ttl_seconds=load_stats_cache_ttl(file_config))
     app.state.verify_limiter = RateLimiter(rate_per_second=settings.worker_verify_rate)
-    app.state.admin_jobs = AdminJobManager(on_complete=app.state.stats_cache.clear)
+    app.state.admin_jobs = AdminJobManager(on_complete=app.state.stats_cache.clear, persist=True)
     app.state.detail_rate_limiter = _SlidingWindowLimiter(load_detail_rate_limit(file_config))
     app.state.auth_rate_limiter = _SlidingWindowLimiter(load_auth_rate_limit(file_config))
 

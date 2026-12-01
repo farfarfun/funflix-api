@@ -567,3 +567,93 @@ class TestApiOptimizations:
         await mgr.shutdown()
         assert slow.status == "failed"
         assert "collect:slow-src" not in mgr._active_keys
+
+    async def test_derive_provider_stats_does_not_double_count_total(
+        self, admin_client, session
+    ) -> None:
+        session.add(_resource("dbl_1", provider=Provider.QUARK, status=CheckStatus.VALID))
+        session.add(_resource("dbl_2", provider=Provider.QUARK, status=CheckStatus.INVALID))
+        await session.commit()
+
+        # 先调 /stats 预热 providers 派生缓存，再不带 refresh 调 /stats/providers 验证不会翻倍
+        await admin_client.get("/api/v1/stats", params={"refresh": "true"})
+        derived = (await admin_client.get("/api/v1/stats/providers")).json()
+        assert derived["quark"] == {
+            "total": 2,
+            "valid": 1,
+            "unchecked": 0,
+            "invalid": 1,
+            "other": 0,
+        }
+
+    async def test_stats_trends_endpoint_returns_requested_days(self, admin_client) -> None:
+        resp = await admin_client.get("/api/v1/stats/trends", params={"days": 7})
+        assert resp.status_code == 200
+        points = resp.json()
+        assert len(points) == 7
+        assert all("date" in p and "resources_created" in p for p in points)
+
+    async def test_admin_job_persisted_in_db_visible_across_managers(
+        self, admin_client, session
+    ) -> None:
+        from funflix.models import AdminJob
+
+        # 模拟另一 worker 写入的持久化任务记录，当前进程的 AdminJobManager 内存为空也能查到与清理
+        row = AdminJob(
+            id="persisted-job-1",
+            kind="reconcile",
+            target="counters",
+            target_label="冗余计数对账",
+            status="succeeded",
+            summary="全部冗余计数一致，无需修复",
+            created_at=utcnow(),
+            finished_at=utcnow(),
+        )
+        session.add(row)
+        await session.commit()
+
+        listed = (await admin_client.get("/api/v1/jobs")).json()
+        assert any(item["id"] == "persisted-job-1" for item in listed)
+
+        fetched = (await admin_client.get("/api/v1/jobs/persisted-job-1")).json()
+        assert fetched["status"] == "succeeded"
+
+        cleared = (await admin_client.delete("/api/v1/jobs")).json()
+        assert cleared["cleared"] >= 1
+        assert (await admin_client.get("/api/v1/jobs/persisted-job-1")).status_code == 404
+
+    async def test_submit_reconcile_and_enrich_job_endpoints(
+        self, admin_client, monkeypatch
+    ) -> None:
+        from contextlib import asynccontextmanager
+
+        from funflix.base.config import Settings
+        from funflix.services.counters import CounterReconcileReport
+
+        @asynccontextmanager
+        async def _fake_scope():
+            yield None
+
+        async def _fake_reconcile(_session, **kwargs):
+            return CounterReconcileReport(
+                media_drifted=1, work_drifted=1, media_repaired=1, work_repaired=1
+            )
+
+        monkeypatch.setattr("funflix_api.v1.jobs.session_scope", _fake_scope)
+        monkeypatch.setattr("funflix_api.v1.jobs.reconcile_counters", _fake_reconcile)
+        monkeypatch.setattr("funflix_api.v1.jobs.get_settings", lambda: Settings(tmdb_api_key=None))
+
+        # 未配置 TMDB key 时返回明确 422
+        no_key = await admin_client.post("/api/v1/jobs/works/enrich")
+        assert no_key.status_code == 422
+
+        rec = await admin_client.post("/api/v1/jobs/db/reconcile-counters")
+        assert rec.status_code == 202
+        job = rec.json()
+        for _ in range(20):
+            polled = (await admin_client.get(f"/api/v1/jobs/{job['id']}")).json()
+            if polled["status"] in ("succeeded", "failed"):
+                break
+            await asyncio.sleep(0.02)
+        assert polled["status"] == "succeeded"
+        assert "修复季计数 1/1" in polled["summary"]

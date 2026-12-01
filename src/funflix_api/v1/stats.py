@@ -13,15 +13,30 @@ import asyncio
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 from fastapi import APIRouter, Query, Request
-from funflix.schemas.stats import PipelineStatsOut
-from funflix.services.stats import collect_provider_stats, collect_stats
+from funflix.schemas.stats import DailyTrendPointOut, PipelineStatsOut
+from funflix.services.stats import collect_daily_trends, collect_provider_stats, collect_stats
 
 from funflix_api.deps import AdminUserDep, SessionDep
 
 router = APIRouter(prefix="/stats", tags=["stats"])
+
+
+@runtime_checkable
+class CacheBackend(Protocol):
+    """统计/聚合结果缓存后端协议，默认使用进程内 `StatsCache`，可按需替换为 Redis 实现。"""
+
+    def get_fresh(self, key: str) -> tuple[bool, Any]: ...
+
+    def set_value(self, key: str, value: Any) -> None: ...
+
+    async def get_or_load(
+        self, key: str, loader: Callable[[], Awaitable[Any]], *, refresh: bool = False
+    ) -> Any: ...
+
+    def clear(self) -> None: ...
 
 
 class StatsCache:
@@ -84,16 +99,17 @@ def _derive_provider_stats(full: PipelineStatsOut) -> dict[str, dict[str, int]]:
     """从完整 PipelineStats 派生各网盘状态分布，避免重复全表扫描。"""
     buckets: dict[str, dict[str, int]] = {}
     for provider, by_status in full.resource_by_provider_check.items():
-        total = sum(by_status.values())
         valid = by_status.get("valid", 0)
         unchecked = by_status.get("unchecked", 0)
         invalid = by_status.get("invalid", 0)
+        other = by_status.get("other", 0)
+        total = by_status.get("total", valid + unchecked + invalid + other)
         buckets[provider] = {
             "total": total,
             "valid": valid,
             "unchecked": unchecked,
             "invalid": invalid,
-            "other": total - valid - unchecked - invalid,
+            "other": other,
         }
     return buckets
 
@@ -138,3 +154,24 @@ async def get_provider_stats(
         return await _load()
     await session.rollback()
     return await cache.get_or_load("providers", _load, refresh=refresh)
+
+
+@router.get("/trends", response_model=list[DailyTrendPointOut])
+async def get_daily_trends(
+    request: Request,
+    session: SessionDep,
+    _: AdminUserDep,
+    days: int = Query(default=7, ge=1, le=30, description="统计最近多少天（UTC，默认 7 天）"),
+    refresh: bool = Query(default=False, description="强制穿透缓存重新聚合"),
+) -> list[DailyTrendPointOut]:
+    """返回最近 N 天的每日采集文本、新增资源与校验吞吐趋势，供大盘可视化。"""
+    cache: StatsCache | None = getattr(request.app.state, "stats_cache", None)
+
+    async def _load() -> list[DailyTrendPointOut]:
+        points = await collect_daily_trends(session, days=days)
+        return [DailyTrendPointOut.model_validate(p) for p in points]
+
+    if cache is None:
+        return await _load()
+    await session.rollback()
+    return await cache.get_or_load(f"trends:{days}", _load, refresh=refresh)

@@ -424,7 +424,7 @@ fastapi = [
 
 [[package]]
 name = "funflix"
-version = "1.0.43"
+version = "1.0.44"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiosqlite" },
@@ -444,12 +444,12 @@ dependencies = [
     { name = "typer" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/78/83/c3d035198620e98d58f2b63ccc39e34646eac6c09ded1cfbe2304fc6f124/funflix-1.0.43-py3-none-any.whl", hash = "sha256:f8a4c995c1c027bae5596731215419d0e9b4dd1277ae1c2fa89a4fb060f071fb", size = 490955, upload-time = "2026-12-01T11:40:55.817Z" },
+    { url = "https://files.pythonhosted.org/packages/c3/c2/75910c492877a6f7212141780bd0a9166625c8e08522dad6a40da6d26e41/funflix-1.0.44-py3-none-any.whl", hash = "sha256:7c795ff65277a0f132284667daca8b8156b3753f48be7852547d4d824a78c99c", size = 503099, upload-time = "2026-12-01T12:09:42.761Z" },
 ]
 
 [[package]]
 name = "funflix-api"
-version = "1.0.43"
+version = "1.0.44"
 source = { editable = "." }
 dependencies = [
     { name = "authlib" },
@@ -476,7 +476,7 @@ requires-dist = [
     { name = "authlib", specifier = ">=1.6.5" },
     { name = "fastapi", specifier = ">=0.117.0" },
     { name = "funauth", extras = ["fastapi"], specifier = ">=0.2.3" },
-    { name = "funflix", specifier = ">=1.0.43" },
+    { name = "funflix", specifier = ">=1.0.44" },
     { name = "funsecret", specifier = ">=2.1.1" },
     { name = "itsdangerous", specifier = ">=2.0" },
     { name = "joserfc", specifier = ">=1.7" },
